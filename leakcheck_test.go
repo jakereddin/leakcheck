@@ -160,7 +160,9 @@ func TestConstantTimeCompareNotFlagged(t *testing.T) {
 func TestDeterministicInputsForSameSeed(t *testing.T) {
 	collect := func() []byte {
 		var seen []byte
-		_, err := Run(Config{InputSize: 4, SamplesPerRound: 100, MaxRounds: 1, Seed: 42}, func(in []byte) {
+		// Reps is fixed so calibration, which depends on timing, cannot change
+		// how many times op is called between runs.
+		_, err := Run(Config{InputSize: 4, Reps: 1, SamplesPerRound: 100, MaxRounds: 1, Seed: 42}, func(in []byte) {
 			seen = append(seen, in...)
 		})
 		if err != nil {
@@ -176,5 +178,43 @@ func TestDeterministicInputsForSameSeed(t *testing.T) {
 		if a[i] != b[i] {
 			t.Fatalf("input streams diverge at byte %d", i)
 		}
+	}
+}
+
+func TestAutoRepsBatchesVeryFastFunctions(t *testing.T) {
+	res, err := Run(Config{InputSize: 8, SamplesPerRound: 200, MaxRounds: 1}, func(in []byte) {
+		sink += int(in[0])
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Log(res)
+	if res.Clock == "" || res.ClockGranularityNs <= 0 {
+		t.Fatalf("clock details missing: %q, %v ns", res.Clock, res.ClockGranularityNs)
+	}
+	if res.Reps < 2 {
+		t.Fatalf("automatic Reps should batch a very fast function, got %d", res.Reps)
+	}
+}
+
+func TestTooCoarseTimerNeverReportsCleanPass(t *testing.T) {
+	// A single call of a trivial function per sample is shorter than the
+	// timer's own step, so the tool cannot see anything. It must say so
+	// instead of reporting that no leak was found.
+	res, err := Run(Config{InputSize: 8, Reps: 1, SamplesPerRound: 2000, MaxRounds: 2}, func(in []byte) {
+		sink++
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Log(res)
+	if !res.TimerTooCoarse {
+		t.Fatal("expected TimerTooCoarse for samples shorter than the clock step")
+	}
+	if res.Verdict == NoLeakDetected {
+		t.Fatal("a too-coarse timer must not produce a clean pass")
+	}
+	if len(res.Warnings) == 0 {
+		t.Fatal("expected a warning explaining the problem")
 	}
 }

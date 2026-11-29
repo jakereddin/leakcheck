@@ -19,7 +19,6 @@ import (
 	"runtime/debug"
 	"strings"
 	"testing"
-	"time"
 )
 
 // Verdict is the outcome of a run.
@@ -30,7 +29,8 @@ const (
 	// found. It does not prove the code is constant-time.
 	NoLeakDetected Verdict = iota
 	// Inconclusive means the t-statistic crossed WarnT but never stayed above
-	// FailT for Confirm consecutive rounds. Re-run with more rounds, or on a
+	// FailT for Confirm consecutive rounds, or the timer was too coarse to
+	// trust a clean result. Re-run with more rounds, a larger Reps, or on a
 	// quieter machine.
 	Inconclusive
 	// Leak means |t| stayed above FailT for Confirm consecutive rounds.
@@ -60,9 +60,9 @@ type Config struct {
 	// class is the full-match case.
 	Fixed []byte
 
-	// Reps is how many calls are made inside each timed sample. Raise it for
-	// very fast functions so timer overhead does not swamp the signal.
-	// Default 1.
+	// Reps is how many calls are made inside each timed sample. Zero (the
+	// default) picks a value automatically from the measured clock resolution
+	// and the cost of one call. Set it explicitly to override.
 	Reps int
 
 	// SamplesPerRound is the number of timed samples per round, split across
@@ -91,13 +91,20 @@ type Config struct {
 
 // Result describes a finished run.
 type Result struct {
-	Verdict      Verdict
-	MaxT         float64    // largest |t| over all crops at the final round
-	WorstCrop    float64    // the crop percentile that produced MaxT
-	Rounds       int        // rounds actually executed
-	Samples      [2]int     // samples collected per class (0 = fixed, 1 = random)
-	MeanNs       [2]float64 // mean time per call in ns, uncropped, per class
-	History      []float64  // max |t| after each round
+	Verdict   Verdict
+	MaxT      float64    // largest |t| over all crops at the final round
+	WorstCrop float64    // the crop percentile that produced MaxT
+	Rounds    int        // rounds actually executed
+	Samples   [2]int     // samples collected per class (0 = fixed, 1 = random)
+	MeanNs    [2]float64 // mean time per call in ns, uncropped, per class
+	History   []float64  // max |t| after each round
+
+	Reps               int      // calls per timed sample actually used
+	Clock              string   // which clock was used
+	ClockGranularityNs float64  // typical smallest step of that clock
+	TimerTooCoarse     bool     // samples were too short to measure reliably
+	Warnings           []string // problems that affect how far to trust the verdict
+
 	Config       Config
 	StoppedEarly bool
 }
@@ -108,6 +115,11 @@ func (r Result) String() string {
 		r.Verdict, r.MaxT, r.WorstCrop, r.Rounds, r.Samples[0], r.Samples[1])
 	fmt.Fprintf(&b, "mean per call: fixed %.1f ns, random %.1f ns (diff %.1f ns)\n",
 		r.MeanNs[0], r.MeanNs[1], r.MeanNs[0]-r.MeanNs[1])
+	fmt.Fprintf(&b, "clock: %s, step ~%.0f ns, %d calls per sample\n",
+		r.Clock, r.ClockGranularityNs, r.Reps)
+	for _, w := range r.Warnings {
+		fmt.Fprintf(&b, "warning: %s\n", w)
+	}
 	fmt.Fprintf(&b, "max|t| per round:")
 	for _, t := range r.History {
 		fmt.Fprintf(&b, " %.1f", t)
@@ -128,8 +140,8 @@ func (c *Config) applyDefaults() error {
 	if c.InputSize == 0 {
 		return errors.New("leakcheck: input size must be positive")
 	}
-	if c.Reps <= 0 {
-		c.Reps = 1
+	if c.Reps < 0 {
+		return errors.New("leakcheck: Reps must not be negative")
 	}
 	if c.SamplesPerRound <= 0 {
 		c.SamplesPerRound = 10000
@@ -213,11 +225,11 @@ func Run(cfg Config, op func(input []byte)) (Result, error) {
 		reps := cfg.Reps
 		for i := 0; i < n; i++ {
 			in := buf[i*size : (i+1)*size]
-			start := time.Now()
+			start := clockNow()
 			for r := 0; r < reps; r++ {
 				op(in)
 			}
-			times[i] = float64(time.Since(start).Nanoseconds()) / float64(reps)
+			times[i] = clockToNs(clockNow()-start) / float64(reps)
 		}
 	}
 
@@ -228,10 +240,21 @@ func Run(cfg Config, op func(input []byte)) (Result, error) {
 		op(warm)
 	}
 
+	// Find out how finely the clock can see, and size samples to suit it.
+	step := clockGranularity()
+	if cfg.Reps == 0 {
+		cfg.Reps = calibrateReps(op, warm, step)
+	}
+
 	stats := make([]welch, len(cfg.Crops))
 	thresholds := make([]float64, len(cfg.Crops))
 	var rawSum [2]float64
-	res := Result{Config: cfg}
+	res := Result{
+		Config:             cfg,
+		Reps:               cfg.Reps,
+		Clock:              clockName(),
+		ClockGranularityNs: step,
+	}
 	above := 0
 
 	for round := 1; round <= cfg.MaxRounds; round++ {
@@ -260,7 +283,7 @@ func Run(cfg Config, op func(input []byte)) (Result, error) {
 
 		maxT, worst := 0.0, 1.0
 		for k := range stats {
-			if t := math.Abs(stats[k].t()); t > maxT || math.IsNaN(maxT) {
+			if t := math.Abs(stats[k].t()); t > maxT {
 				maxT, worst = t, cfg.Crops[k]
 			}
 		}
@@ -293,12 +316,32 @@ func Run(cfg Config, op func(input []byte)) (Result, error) {
 			res.Verdict = Inconclusive
 		}
 	}
+
+	// If a sample is not much longer than one clock step, quantisation noise
+	// can hide a real leak, so a clean result cannot be trusted. A confirmed
+	// leak stands, because noise does not create one.
+	total := res.Samples[0] + res.Samples[1]
+	if total > 0 {
+		sampleNs := (rawSum[0] + rawSum[1]) / float64(total) * float64(cfg.Reps)
+		if sampleNs < minSampleOverStep*step {
+			res.TimerTooCoarse = true
+			res.Warnings = append(res.Warnings, fmt.Sprintf(
+				"timer too coarse for this function: a sample takes about %.0f ns but the clock steps in about %.0f ns; "+
+					"raise Config.Reps (or leave it at 0 for automatic selection). A clean result at this resolution is not meaningful.",
+				sampleNs, step))
+			if res.Verdict == NoLeakDetected {
+				res.Verdict = Inconclusive
+			}
+		}
+	}
+
 	res.Config = cfg
 	return res, nil
 }
 
 // Check runs Run inside a test. It fails the test on Leak, logs a warning on
-// Inconclusive, and skips under `go test -short` because a run takes seconds.
+// Inconclusive, skips when the timer is too coarse to give a trustworthy
+// clean result, and skips under `go test -short` because a run takes seconds.
 func Check(tb testing.TB, cfg Config, op func(input []byte)) Result {
 	tb.Helper()
 	if testing.Short() {
@@ -308,10 +351,12 @@ func Check(tb testing.TB, cfg Config, op func(input []byte)) Result {
 	if err != nil {
 		tb.Fatal(err)
 	}
-	switch res.Verdict {
-	case Leak:
+	switch {
+	case res.Verdict == Leak:
 		tb.Fatalf("timing leak detected\n%s", res)
-	case Inconclusive:
+	case res.TimerTooCoarse:
+		tb.Skipf("timer too coarse to test this function reliably\n%s", res)
+	case res.Verdict == Inconclusive:
 		tb.Logf("inconclusive timing result (not failing)\n%s", res)
 	default:
 		tb.Logf("%s", res)
