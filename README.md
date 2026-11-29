@@ -20,22 +20,24 @@ func TestCompareIsConstantTime(t *testing.T) {
 
     leakcheck.Check(t, leakcheck.Config{
         Fixed: secret, // fixed class = the full-match case
-        Reps:  100,    // calls per timed sample; raise for very fast functions
+        // Reps (calls per timed sample) is chosen automatically when left at 0
     }, func(in []byte) {
         subtle.ConstantTimeCompare(secret, in)
     })
 }
 ```
 
-`Check` fails the test on a confirmed leak, logs on an inconclusive result, and
-skips under `go test -short` because a run takes a few seconds. `Run` returns the
-raw `Result` if you want to build your own reporting.
+`Check` fails the test on a confirmed leak, logs on an inconclusive result, skips
+when the timer is too coarse to give a trustworthy answer, and skips under
+`go test -short` because a run takes a few seconds. `Run` returns the raw `Result`
+if you want to build your own reporting.
 
 Example output for a comparison that exits at the first mismatch:
 
 ```
-LEAK DETECTED: max|t| = 2632.47 (crop 0.90) after 3 rounds, 14971 fixed / 15029 random samples
-mean per call: fixed 12.9 ns, random 2.8 ns (diff 10.2 ns)
+LEAK DETECTED: max|t| = 5672.57 (crop 0.75) after 3 rounds, 14971 fixed / 15029 random samples
+mean per call: fixed 11.8 ns, random 2.5 ns (diff 9.3 ns)
+clock: time.Now (monotonic), step ~26 ns, 100 calls per sample
 ```
 
 ## What it does to limit false alarms
@@ -52,6 +54,21 @@ mean per call: fixed 12.9 ns, random 2.8 ns (diff 10.2 ns)
   generated before timing starts, and the garbage collector is paused during each
   round.
 
+## What it does to avoid false reassurance
+
+A test that cannot see anything also reports no leak, so `leakcheck` checks that it
+can see.
+
+- **Clock resolution check.** Before measuring, it finds the smallest step of the
+  clock. If `Reps` is 0 it picks enough calls per sample to make each sample long
+  compared with that step.
+- **No clean pass on a blind timer.** If samples are still too short compared with
+  the clock step (for example, a very small explicit `Reps`), the result is
+  downgraded to inconclusive with a warning, and `Check` skips instead of passing.
+  A confirmed leak still counts, because noise cannot create one.
+- **Windows.** The standard Go clock can tick as coarsely as about a millisecond on
+  Windows, so the Windows build reads the performance counter directly.
+
 ## Measured behaviour
 
 On a 2-core Linux VM (Go 1.24):
@@ -65,7 +82,8 @@ On a 2-core Linux VM (Go 1.24):
 | Same, with both cores busy with other work | 40 of 40 passed |
 
 These are synthetic in-process tests on one machine. Treat them as a sanity check,
-not a guarantee for your hardware.
+not a guarantee for your hardware. The repository's CI also runs the suite on macOS
+and Windows.
 
 ## Limitations
 
@@ -77,8 +95,9 @@ not a guarantee for your hardware.
 - **Timing only.** It does not look at cache lines, power, or speculative execution.
 - **Machine specific.** Results reflect this CPU, compiler version and flags. The Go
   compiler and CPU can change timing behaviour between versions.
-- **Closure overhead.** The function under test should do real work. Use `Reps` so
-  timer cost is small relative to what you measure.
+- **Closure overhead.** The function under test should do real work, and the
+  automatic `Reps` keeps timer cost small relative to it. If you set `Reps`
+  yourself, a "timer too coarse" warning means it is too low.
 - **Shared CI runners are noisy.** If a check is inconclusive, raise `MaxRounds` or
   run it on a dedicated runner.
 
