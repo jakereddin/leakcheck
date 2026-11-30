@@ -85,8 +85,56 @@ These are synthetic in-process tests on one machine. Treat them as a sanity chec
 not a guarantee for your hardware. The repository's CI also runs the suite on macOS
 and Windows.
 
+## Worked example: a real timing bug
+
+[CVE-2015-10004 / GO-2020-0023](https://pkg.go.dev/vuln/GO-2020-0023) was a timing
+side channel in [`robbert229/jwt`](https://github.com/robbert229/jwt). Token
+validation compared the expected HMAC signature with `strings.Compare`. The fix, in
+commit `ca1404ee6e83` (a merge of PR #13), is a single line: `hmac.Equal`. The
+vulnerable parent commit is `2eb16e9`. Both are public, so the library can be tested
+before and after the fix.
+
+The signature is attacker-controlled and the comparison reports how far a guess
+matched, so a **good test uses two classes that are both rejected**: the real
+signature with only its last character wrong, against random signatures. If you use
+the fully correct signature as the fixed class you are comparing the accept path with
+the reject path, and any difference there is expected, not a bug. In this library the
+reject path also builds an error that records a stack trace, which is extra work the
+accept path does not do.
+
+[`realworld_test.go`](realworld_test.go) reproduces just the comparison, with no
+third-party code. What `leakcheck` reported (2-core Linux VM, Go 1.24):
+
+| Test | Result |
+|---|---|
+| `strings.Compare` on a 43-byte signature (the vulnerable line) | Leak in 3 rounds, `\|t\|` 183 and 1,083 in two runs, about 1.5 to 2.4 ns per call |
+| `hmac.Equal` (the fix) | No leak detected, `\|t\|` about 1.1 to 1.2 after 600k samples |
+
+I also ran the whole library end to end (`Algorithm.Validate`, about 5 to 6 µs per
+call), using the same two classes:
+
+| Version | Samples | Result |
+|---|---|---|
+| Fixed (`ca1404ee6e83`) | 1.2 million | No leak detected, `\|t\|` 1.8 |
+| Fixed (`ca1404ee6e83`) | 15 million | No leak detected, `\|t\|` 3.0 |
+| Vulnerable (`2eb16e9`) | 1.2 million | **Not detected**, `\|t\|` 1.4 |
+| Vulnerable (`2eb16e9`) | 13.4 million | Leak detected, `\|t\|` 10.14, only just over the threshold of 10 |
+| Vulnerable (`2eb16e9`), second seed | 15 million | Inconclusive, `\|t\|` 8.15 |
+
+**What this shows.** The leak is a couple of nanoseconds. Tested on its own,
+`leakcheck` finds it in under a second. Buried inside a 5 to 6 µs call it is only
+borderline detectable after about 15 million samples (around 90 seconds), and it
+was not found at the default size. The vulnerable version separated from the fixed
+one consistently (`|t|` 8 to 10 against 1.8 to 3), but a single run at that size
+would not reliably fail a test. Test the comparison itself, not the whole request
+path. These are one machine, one Go version and a small number of runs.
+
 ## Limitations
 
+- **Small leaks inside big functions need many samples.** The noise in a timing
+  measurement comes from everything the function does, not only the leaky part.
+  The required sample count grows with the square of the noise divided by the
+  leak. See the worked example above.
 - **Statistics cannot prove absence.** Passing means no difference was found at the
   sample count used. A tiny leak may need far more rounds.
 - **Only the two classes you test.** Fixed vs random catches input-dependent timing
