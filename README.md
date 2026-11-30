@@ -40,6 +40,52 @@ mean per call: fixed 11.8 ns, random 2.5 ns (diff 9.3 ns)
 clock: time.Now (monotonic), step ~26 ns, 100 calls per sample
 ```
 
+## Several fixed inputs in one run
+
+A single fixed class can only show that two kinds of input behave differently. To find
+out *which* inputs differ, give `Classes` instead of `Fixed`:
+
+```go
+leakcheck.Check(t, leakcheck.Config{
+    Classes: []leakcheck.Class{
+        {Name: "first-byte-wrong", Input: wrongAt(secret, 0)},
+        {Name: "middle-byte-wrong", Input: wrongAt(secret, 16)},
+        {Name: "last-byte-wrong", Input: wrongAt(secret, 31)},
+    },
+}, func(in []byte) {
+    compare(secret, in)
+})
+```
+
+Every class is compared with the random baseline and with every other class, and the
+report names the pair that differs. For a comparison that exits at the first mismatch:
+
+```
+LEAK DETECTED: max|t| = 370.27 (crop 0.90, first-byte-wrong vs last-byte-wrong) after 3 rounds
+  first-byte-wrong            7543 samples, mean 4.2 ns per call
+  middle-byte-wrong           7492 samples, mean 17.4 ns per call
+  last-byte-wrong             7587 samples, mean 29.1 ns per call
+  random                      7378 samples, mean 4.2 ns per call
+  first-byte-wrong vs last-byte-wrong: |t| = 370.27 (crop 0.90)
+  last-byte-wrong vs random: |t| = 366.83 (crop 0.90)
+  ...
+  first-byte-wrong vs random: |t| = 1.31 (crop 0.95)
+```
+
+The last line is the useful part: random inputs also mismatch at the first byte, so
+those two classes behave alike, and the cost grows with how far the input matches.
+
+- All classes must be the same length, names must be unique, `random` is reserved, and
+  there can be at most 16 classes.
+- Samples are split evenly, so each class gets fewer samples than in a single-class
+  run of the same size. Raise `SamplesPerRound` or `MaxRounds` to compensate.
+- The thresholds are **not** adjusted for the number of comparisons. Under normally
+  distributed noise the chance of `|t|` above 10 is about 1.5e-23 per test, so even
+  hundreds of tests do not matter. Real timing noise is not normal, which is what
+  cropping and confirmation are for. In practice, 80 runs of a constant-time
+  comparison with four classes (six comparisons), half of them with both cores busy,
+  produced no leak reports and no inconclusive results.
+
 ## What it does to limit false alarms
 
 - **Randomised interleaving.** Class order is random per sample, so clock drift,
@@ -137,9 +183,10 @@ path. These are one machine, one Go version and a small number of runs.
   leak. See the worked example above.
 - **Statistics cannot prove absence.** Passing means no difference was found at the
   sample count used. A tiny leak may need far more rounds.
-- **Only the two classes you test.** Fixed vs random catches input-dependent timing
+- **Only the classes you test.** Fixed vs random catches input-dependent timing
   broadly, but a leak that triggers only for specific rare inputs can be missed.
-  Choose `Fixed` to hit the interesting path (for example, the secret itself).
+  Choose `Fixed` or `Classes` to hit the interesting paths (for example, the secret
+  itself, or the secret with one byte wrong).
 - **Timing only.** It does not look at cache lines, power, or speculative execution.
 - **Machine specific.** Results reflect this CPU, compiler version and flags. The Go
   compiler and CPU can change timing behaviour between versions.
@@ -151,7 +198,6 @@ path. These are one machine, one Go version and a small number of runs.
 
 ## Roadmap
 
-- Multiple fixed classes in one run
 - Second-order (centred-product) preprocessing, as in dudect
 - JUnit and SARIF output for CI dashboards
 - A shared test-methodology spec, with ports for Rust and Python

@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"math"
 	mrand "math/rand/v2"
+	"strings"
 	"testing"
 )
 
@@ -216,5 +217,114 @@ func TestTooCoarseTimerNeverReportsCleanPass(t *testing.T) {
 	}
 	if len(res.Warnings) == 0 {
 		t.Fatal("expected a warning explaining the problem")
+	}
+}
+
+// ---- multiple fixed classes ----
+
+func TestClassesValidation(t *testing.T) {
+	op := func([]byte) {}
+	a, b := []byte("aaaa"), []byte("bbbb")
+	cases := map[string]Config{
+		"both Fixed and Classes": {Fixed: a, Classes: []Class{{"x", a}}},
+		"empty name":             {Classes: []Class{{"", a}}},
+		"reserved name":          {Classes: []Class{{"random", a}}},
+		"duplicate name":         {Classes: []Class{{"x", a}, {"x", b}}},
+		"empty input":            {Classes: []Class{{"x", []byte{}}}},
+		"mismatched lengths":     {Classes: []Class{{"x", a}, {"y", []byte("bbbbb")}}},
+		"InputSize mismatch":     {InputSize: 9, Classes: []Class{{"x", a}}},
+	}
+	many := make([]Class, maxClasses+1)
+	for i := range many {
+		many[i] = Class{Name: string(rune('a' + i)), Input: a}
+	}
+	cases["too many classes"] = Config{Classes: many}
+	for name, cfg := range cases {
+		if _, err := Run(cfg, op); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+}
+
+func TestClassesDoNotMutateCallerSlices(t *testing.T) {
+	in := []byte("abcd")
+	cfg := Config{Classes: []Class{{"x", in}}, SamplesPerRound: 100, MaxRounds: 1, Reps: 1}
+	if _, err := Run(cfg, func(b []byte) { b[0] = 'Z' }); err != nil {
+		t.Fatal(err)
+	}
+	if string(in) != "abcd" || cfg.Classes[0].Name != "x" {
+		t.Fatalf("caller's config was modified: %q", in)
+	}
+}
+
+func flipAt(secret []byte, i int) []byte {
+	c := append([]byte(nil), secret...)
+	c[i] ^= 0x01
+	return c
+}
+
+func compareT(res Result, a, b string) float64 {
+	for _, c := range res.Comparisons {
+		if (c.A == a && c.B == b) || (c.A == b && c.B == a) {
+			return c.T
+		}
+	}
+	return math.NaN()
+}
+
+func prefixClasses(secret []byte) []Class {
+	return []Class{
+		{"first-byte-wrong", flipAt(secret, 0)},
+		{"middle-byte-wrong", flipAt(secret, len(secret)/2)},
+		{"last-byte-wrong", flipAt(secret, len(secret)-1)},
+	}
+}
+
+func TestMultiClassLocatesEarlyExitLeak(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow")
+	}
+	secret := newSecret(t, 32)
+	res, err := Run(Config{Classes: prefixClasses(secret), MaxRounds: 10}, func(in []byte) {
+		if leakyEqual(secret, in) {
+			sink++
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Log(res)
+	if res.Verdict != Leak {
+		t.Fatalf("early-exit comparison not detected with several classes: %s", res.Verdict)
+	}
+	if res.Worst.A != "last-byte-wrong" && res.Worst.B != "last-byte-wrong" {
+		t.Fatalf("worst pair should involve the class that matches the longest prefix, got %s vs %s",
+			res.Worst.A, res.Worst.B)
+	}
+	// Random inputs also mismatch at the first byte, so these two classes
+	// behave alike and should not stand out.
+	if got := compareT(res, "first-byte-wrong", "random"); !(got < res.Config.FailT) {
+		t.Fatalf("first-byte-wrong vs random |t| = %.1f, expected an unremarkable value", got)
+	}
+	if len(res.Classes) != 4 || len(res.Comparisons) != 6 {
+		t.Fatalf("expected 4 classes and 6 comparisons, got %d and %d", len(res.Classes), len(res.Comparisons))
+	}
+	for i := 1; i < len(res.Comparisons); i++ {
+		if res.Comparisons[i].T > res.Comparisons[i-1].T {
+			t.Fatal("comparisons are not sorted by |t| descending")
+		}
+	}
+	if s := res.String(); !strings.Contains(s, "last-byte-wrong") || !strings.Contains(s, " vs ") {
+		t.Fatalf("report does not name the classes:\n%s", s)
+	}
+}
+
+func TestMultiClassConstantTimeNotFlagged(t *testing.T) {
+	secret := newSecret(t, 32)
+	res := Check(t, Config{Classes: prefixClasses(secret)}, func(in []byte) {
+		sink += subtle.ConstantTimeCompare(secret, in)
+	})
+	if res.Verdict == Leak {
+		t.Fatal("subtle.ConstantTimeCompare was flagged with several classes")
 	}
 }
