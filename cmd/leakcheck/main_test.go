@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"io"
 	"os"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jakereddin/leakcheck"
 )
 
 // The tests run this test binary as the program under test. TestMain turns it
@@ -204,5 +207,82 @@ func TestProgramThatNeverRepliesIsStopped(t *testing.T) {
 	}
 	if took := time.Since(start); took > 15*time.Second {
 		t.Fatalf("took %s to give up on a program that never replies", took)
+	}
+}
+
+func TestReportFiles(t *testing.T) {
+	dir := t.TempDir()
+	junit, sarif := dir+"/r.xml", dir+"/r.sarif"
+	code, _, errs := runCLI(t, "loop-leaky", "50000",
+		"-fixed", secretHex, "-samples", "3000", "-rounds", "10",
+		"-junit", junit, "-sarif", sarif, "-sarif-source", "cmd\\harness.go", "--", os.Args[0])
+	if code != exitLeak {
+		t.Fatalf("exit %d, want %d:\n%s", code, exitLeak, errs)
+	}
+	x, err := os.ReadFile(junit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var suite struct {
+		Failures int `xml:"failures,attr"`
+		Cases    []struct {
+			Failure *struct{} `xml:"failure"`
+		} `xml:"testcase"`
+	}
+	if err := xml.Unmarshal(x, &suite); err != nil {
+		t.Fatalf("invalid JUnit XML: %v\n%s", err, x)
+	}
+	if suite.Failures != 1 || len(suite.Cases) != 1 || suite.Cases[0].Failure == nil {
+		t.Fatalf("JUnit should hold one failed case:\n%s", x)
+	}
+	s, err := os.ReadFile(sarif)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var log struct {
+		Version string `json:"version"`
+		Runs    []struct {
+			Results []struct {
+				RuleID    string `json:"ruleId"`
+				Level     string `json:"level"`
+				Locations []struct {
+					Physical struct {
+						Artifact struct {
+							URI string `json:"uri"`
+						} `json:"artifactLocation"`
+					} `json:"physicalLocation"`
+				} `json:"locations"`
+			} `json:"results"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal(s, &log); err != nil {
+		t.Fatalf("invalid SARIF: %v", err)
+	}
+	if log.Version != "2.1.0" || len(log.Runs) != 1 || len(log.Runs[0].Results) != 1 {
+		t.Fatalf("SARIF should hold one result:\n%s", s)
+	}
+	r := log.Runs[0].Results[0]
+	if r.RuleID != "LC001" || r.Level != "error" || r.Locations[0].Physical.Artifact.URI != "cmd/harness.go" {
+		t.Fatalf("unexpected SARIF result: %+v", r)
+	}
+}
+
+func TestReportFilesForCleanRun(t *testing.T) {
+	dir := t.TempDir()
+	junit, sarif := dir+"/r.xml", dir+"/r.sarif"
+	res := leakcheck.Result{Verdict: leakcheck.NoLeakDetected}
+	if err := writeReports(junit, sarif, "", res, []string{"prog"}); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := os.ReadFile(sarif)
+	if !strings.Contains(string(s), `"results": []`) {
+		t.Fatalf("a clean run should have an empty results array:\n%s", s)
+	}
+	x, _ := os.ReadFile(junit)
+	if strings.Contains(string(x), "<failure") || strings.Contains(string(x), "<skipped") {
+		t.Fatalf("a clean run should be a passing case:\n%s", x)
+	}
+	if err := writeReports(dir+"/missing/x.xml", "", "", res, []string{"prog"}); err == nil {
+		t.Fatal("expected an error for an unwritable path")
 	}
 }
