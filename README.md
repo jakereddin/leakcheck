@@ -278,8 +278,8 @@ t-test on each sample's squared distance from its class's mean (dudect's
 centred-product preprocessing), which sees that kind of leak. The report says
 "second-order" when that test produced the worst result.
 
-In a test where the fixed input took 1 µs or 3 µs at random and every other input
-took 2 µs, the first-order test saw nothing (|t| 1.7 to 4.8 over three runs) and the
+In a test on an idle machine (crop 0.99) where the fixed input took 1 µs or 3 µs at
+random and every other input took 2 µs, the first-order test saw nothing (|t| 1.7 to 4.8 over three runs) and the
 second-order test reached |t| in the thousands within three rounds.
 
 It is off by default because it adds comparisons. In 40 runs of constant-time
