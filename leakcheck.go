@@ -86,6 +86,11 @@ type Config struct {
 	// and the cost of one call. Set it explicitly to override.
 	Reps int
 
+	// Warmup is how many untimed calls are made before measuring, so caches,
+	// branch predictors and CPU frequency settle. Zero picks 2000. A negative
+	// value skips the warm-up, which suits operations that take milliseconds.
+	Warmup int
+
 	// SamplesPerRound is the number of timed samples per round, split evenly
 	// across all classes and the random baseline. Default 10000.
 	SamplesPerRound int
@@ -233,6 +238,9 @@ func (c *Config) applyDefaults() error {
 	if c.Reps < 0 {
 		return errors.New("leakcheck: Reps must not be negative")
 	}
+	if c.Warmup == 0 {
+		c.Warmup = 2000
+	}
 	if c.SamplesPerRound <= 0 {
 		c.SamplesPerRound = 10000
 	}
@@ -327,7 +335,7 @@ func Run(cfg Config, op func(input []byte)) (Result, error) {
 	// Warm-up so caches, branch predictors and CPU frequency settle.
 	warm := make([]byte, size)
 	copy(warm, cfg.Classes[0].Input)
-	for i := 0; i < 2000; i++ {
+	for i := 0; i < cfg.Warmup; i++ {
 		op(warm)
 	}
 

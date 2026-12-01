@@ -328,3 +328,23 @@ func TestMultiClassConstantTimeNotFlagged(t *testing.T) {
 		t.Fatal("subtle.ConstantTimeCompare was flagged with several classes")
 	}
 }
+
+func TestWarmupControlsUntimedCalls(t *testing.T) {
+	calls := func(warmup int) int {
+		n := 0
+		// Reps is fixed so calibration does not add calls of its own.
+		_, err := Run(Config{InputSize: 4, Reps: 1, Warmup: warmup, SamplesPerRound: 100, MaxRounds: 1},
+			func([]byte) { n++ })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	def, none, some := calls(0), calls(-1), calls(50)
+	if def-none != 2000 {
+		t.Fatalf("default warm-up should be 2000 calls, got %d", def-none)
+	}
+	if some-none != 50 {
+		t.Fatalf("Warmup: 50 should add 50 calls, got %d", some-none)
+	}
+}
