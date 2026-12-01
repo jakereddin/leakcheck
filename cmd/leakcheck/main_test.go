@@ -142,7 +142,7 @@ func TestSpawnModeDetectsLeak(t *testing.T) {
 func TestJSONOutput(t *testing.T) {
 	code, out, errs := runCLI(t, "loop-constant", "20000",
 		"-fixed", secretHex, "-samples", "200", "-rounds", "2", "-warmup", "-1", "-reps", "1",
-		"-json", "--", os.Args[0])
+		"-json", "-second-order", "--", os.Args[0])
 	if code == exitError {
 		t.Fatalf("exit code %d\n%s", code, errs)
 	}
@@ -157,6 +157,9 @@ func TestJSONOutput(t *testing.T) {
 	}
 	if v, _ := got["verdict"].(string); v == "" || strings.Contains(v, " ") {
 		t.Errorf("verdict %q should be a single word", v)
+	}
+	if w, _ := got["worst"].(map[string]any); w == nil || w["second_order"] == nil {
+		t.Errorf("worst comparison should say whether it came from the second-order test: %v", got["worst"])
 	}
 	if cl, _ := got["classes"].([]any); len(cl) != 2 {
 		t.Errorf("want 2 classes (fixed and random), got %d", len(cl))

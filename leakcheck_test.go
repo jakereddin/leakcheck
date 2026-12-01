@@ -7,6 +7,7 @@ import (
 	mrand "math/rand/v2"
 	"strings"
 	"testing"
+	"time"
 )
 
 var sink int
@@ -346,5 +347,58 @@ func TestWarmupControlsUntimedCalls(t *testing.T) {
 	}
 	if some-none != 50 {
 		t.Fatalf("Warmup: 50 should add 50 calls, got %d", some-none)
+	}
+}
+
+// ---- second-order test ----
+
+// spreadOp takes the same time on average for every input, but the fixed input
+// makes the time vary: half the calls are short and half are long. The random
+// inputs always take the middle time. The work and the random draw are the same
+// for every input and there is no branch on it, so the only difference between
+// the classes is the spread.
+func spreadOp(fixed []byte) func([]byte) {
+	r := mrand.New(mrand.NewPCG(7, 8))
+	return func(in []byte) {
+		bit := time.Duration(r.IntN(2)*2 - 1) // -1 or +1
+		isFixed := time.Duration(0)
+		if string(in) == string(fixed) {
+			isFixed = 1
+		}
+		d := 20*time.Microsecond + isFixed*bit*10*time.Microsecond
+		for s := time.Now(); time.Since(s) < d; {
+		}
+	}
+}
+
+func TestSecondOrderFindsLeakThatFirstOrderCannotSee(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow")
+	}
+	fixed := make([]byte, 8)
+	cfg := Config{Fixed: fixed, Reps: 1, Crops: []float64{0.9}, SamplesPerRound: 5000, MaxRounds: 10}
+	first, err := Run(cfg, spreadOp(fixed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Log("first order only:", first)
+	cfg.SecondOrder = true
+	second, err := Run(cfg, spreadOp(fixed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Log("with second order:", second)
+	if second.Verdict != Leak || !second.Worst.SecondOrder {
+		t.Fatalf("variance-only leak not found by the second-order test: %s, second-order=%v",
+			second.Verdict, second.Worst.SecondOrder)
+	}
+	// Cropping trims the fixed class's long mode more than the other class's, and
+	// a busy machine adds noise, so the first-order test is not always blind
+	// here. The second-order test must still be the stronger of the two.
+	if second.MaxT <= first.MaxT {
+		t.Fatalf("second-order |t| %.1f should exceed the first-order |t| %.1f", second.MaxT, first.MaxT)
+	}
+	if !strings.Contains(second.String(), "second-order") {
+		t.Fatalf("report does not say which test found the leak:\n%s", second)
 	}
 }
