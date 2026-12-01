@@ -100,6 +100,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		warmup   = fs.Int("warmup", 0, "untimed calls before measuring (default 2000, or none in spawn mode)")
 		warnT    = fs.Float64("warn-t", 0, "|t| above which a result is inconclusive (default 10)")
 		failT    = fs.Float64("fail-t", 0, "|t| above which a leak is confirmed (default 20)")
+		second   = fs.Bool("second-order", false, "also test the spread of the timings, to find leaks that leave the mean unchanged")
 		seed     = fs.Uint64("seed", 0, "seed for the input sequence (default: fixed)")
 		timeout  = fs.Duration("timeout", 10*time.Second, "loop mode: give up if the program makes no progress for this long")
 		asJSON   = fs.Bool("json", false, "print the result as JSON")
@@ -140,6 +141,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		WarnT:           *warnT,
 		FailT:           *failT,
 		Seed:            *seed,
+		SecondOrder:     *second,
 	}
 	inputs := 0
 	if *size != 0 {
@@ -251,6 +253,8 @@ type comparisonJSON struct {
 	B    string  `json:"b"`
 	T    float64 `json:"abs_t"`
 	Crop float64 `json:"crop"`
+
+	SecondOrder bool `json:"second_order"`
 }
 
 type classJSON struct {
@@ -290,7 +294,7 @@ func finite(x float64) float64 {
 }
 
 func cmpJSON(c leakcheck.Comparison) comparisonJSON {
-	return comparisonJSON{A: c.A, B: c.B, T: finite(c.T), Crop: c.Crop}
+	return comparisonJSON{A: c.A, B: c.B, T: finite(c.T), Crop: c.Crop, SecondOrder: c.SecondOrder}
 }
 
 func toJSON(r leakcheck.Result, mode string, program []string) resultJSON {

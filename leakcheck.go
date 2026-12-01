@@ -111,6 +111,15 @@ type Config struct {
 	// means "no crop". Default {1, 0.99, 0.95, 0.9, 0.75}.
 	Crops []float64
 
+	// SecondOrder also tests the spread of the timings, not only their mean.
+	// Each sample is replaced by its squared distance from its class's mean
+	// (the centred product used by dudect) and the same t-test is run on those
+	// values. This finds leaks that make a class's timings more or less
+	// variable without moving the average, which the first-order test cannot
+	// see. It adds comparisons, so it slightly raises the chance of a false
+	// alarm; see the README. Off by default.
+	SecondOrder bool
+
 	// Seed makes the input sequence reproducible. Zero picks a fixed default.
 	Seed uint64
 }
@@ -125,8 +134,19 @@ type ClassStats struct {
 // Comparison is the final test between two classes.
 type Comparison struct {
 	A, B string
-	T    float64 // |t|, the largest over all crops
+	T    float64 // |t|, the largest over all crops (and both orders if SecondOrder)
 	Crop float64 // the crop percentile that produced T
+
+	// SecondOrder is true when T came from the test on squared deviations
+	// rather than on the timings themselves.
+	SecondOrder bool
+}
+
+func cropLabel(crop float64, second bool) string {
+	if second {
+		return fmt.Sprintf("crop %.2f, second-order", crop)
+	}
+	return fmt.Sprintf("crop %.2f", crop)
 }
 
 // Result describes a finished run.
@@ -156,8 +176,8 @@ type Result struct {
 func (r Result) String() string {
 	var b strings.Builder
 	if len(r.Classes) > 2 {
-		fmt.Fprintf(&b, "%s: max|t| = %.2f (crop %.2f, %s vs %s) after %d rounds\n",
-			r.Verdict, r.MaxT, r.WorstCrop, r.Worst.A, r.Worst.B, r.Rounds)
+		fmt.Fprintf(&b, "%s: max|t| = %.2f (%s, %s vs %s) after %d rounds\n",
+			r.Verdict, r.MaxT, cropLabel(r.WorstCrop, r.Worst.SecondOrder), r.Worst.A, r.Worst.B, r.Rounds)
 		for _, c := range r.Classes {
 			fmt.Fprintf(&b, "  %-24s %7d samples, mean %.1f ns per call\n", c.Name, c.Samples, c.MeanNs)
 		}
@@ -166,11 +186,11 @@ func (r Result) String() string {
 				fmt.Fprintf(&b, "  ... and %d more comparisons\n", len(r.Comparisons)-i)
 				break
 			}
-			fmt.Fprintf(&b, "  %s vs %s: |t| = %.2f (crop %.2f)\n", c.A, c.B, c.T, c.Crop)
+			fmt.Fprintf(&b, "  %s vs %s: |t| = %.2f (%s)\n", c.A, c.B, c.T, cropLabel(c.Crop, c.SecondOrder))
 		}
 	} else {
-		fmt.Fprintf(&b, "%s: max|t| = %.2f (crop %.2f) after %d rounds, %d fixed / %d random samples\n",
-			r.Verdict, r.MaxT, r.WorstCrop, r.Rounds, r.Samples[0], r.Samples[1])
+		fmt.Fprintf(&b, "%s: max|t| = %.2f (%s) after %d rounds, %d fixed / %d random samples\n",
+			r.Verdict, r.MaxT, cropLabel(r.WorstCrop, r.Worst.SecondOrder), r.Rounds, r.Samples[0], r.Samples[1])
 		fmt.Fprintf(&b, "mean per call: fixed %.1f ns, random %.1f ns (diff %.1f ns)\n",
 			r.MeanNs[0], r.MeanNs[1], r.MeanNs[0]-r.MeanNs[1])
 	}
@@ -368,6 +388,19 @@ func Run(cfg Config, op func(input []byte)) (Result, error) {
 	for i := range accs {
 		accs[i] = make([]acc, k+1)
 	}
+	var accs2 [][]acc // squared deviations, same shape; only used with SecondOrder
+	var centers, pre [][]acc
+	if cfg.SecondOrder {
+		accs2 = make([][]acc, len(cfg.Crops))
+		centers = make([][]acc, len(cfg.Crops))
+		pre = make([][]acc, len(cfg.Crops))
+		for i := range accs2 {
+			accs2[i] = make([]acc, k+1)
+			centers[i] = make([]acc, k+1)
+			pre[i] = make([]acc, k+1)
+		}
+	}
+	pairOrder2 := make([]bool, len(pairs))
 	thresholds := make([]float64, len(cfg.Crops))
 	counts := make([]int, k+1)
 	rawSum := make([]float64, k+1)
@@ -393,6 +426,25 @@ func Run(cfg Config, op func(input []byte)) (Result, error) {
 			}
 		}
 
+		if cfg.SecondOrder {
+			// Centre on each class's mean so far. The first round has none yet,
+			// so it uses that round's own class means.
+			for ci := range accs {
+				copy(centers[ci], accs[ci])
+			}
+			if round == 1 {
+				for i := 0; i < n; i++ {
+					for ci := range accs {
+						if times[i] <= thresholds[ci] {
+							pre[ci][classes[i]].push(times[i])
+						}
+					}
+				}
+				for ci := range accs {
+					copy(centers[ci], pre[ci])
+				}
+			}
+		}
 		for i := 0; i < n; i++ {
 			c := int(classes[i])
 			x := times[i]
@@ -401,17 +453,27 @@ func Run(cfg Config, op func(input []byte)) (Result, error) {
 			for ci := range accs {
 				if x <= thresholds[ci] {
 					accs[ci][c].push(x)
+					if cfg.SecondOrder {
+						d := x - centers[ci][c].mean
+						accs2[ci][c].push(d * d)
+					}
 				}
 			}
 		}
 
 		maxT, worst := 0.0, 0
 		for pi, p := range pairs {
-			pairT[pi], pairCrop[pi] = 0, 1
+			pairT[pi], pairCrop[pi], pairOrder2[pi] = 0, 1, false
 			for ci := range accs {
 				t := math.Abs(welchT(&accs[ci][p.a], &accs[ci][p.b]))
 				if t > pairT[pi] {
-					pairT[pi], pairCrop[pi] = t, cfg.Crops[ci]
+					pairT[pi], pairCrop[pi], pairOrder2[pi] = t, cfg.Crops[ci], false
+				}
+				if cfg.SecondOrder {
+					t2 := math.Abs(welchT(&accs2[ci][p.a], &accs2[ci][p.b]))
+					if t2 > pairT[pi] {
+						pairT[pi], pairCrop[pi], pairOrder2[pi] = t2, cfg.Crops[ci], true
+					}
 				}
 			}
 			if pairT[pi] > maxT {
@@ -422,7 +484,7 @@ func Run(cfg Config, op func(input []byte)) (Result, error) {
 		res.MaxT, res.WorstCrop, res.Rounds = maxT, pairCrop[worst], round
 		res.Worst = Comparison{
 			A: names[pairs[worst].a], B: names[pairs[worst].b],
-			T: pairT[worst], Crop: pairCrop[worst],
+			T: pairT[worst], Crop: pairCrop[worst], SecondOrder: pairOrder2[worst],
 		}
 
 		if maxT > cfg.FailT {
@@ -450,7 +512,7 @@ func Run(cfg Config, op func(input []byte)) (Result, error) {
 	res.MeanNs = [2]float64{res.Classes[0].MeanNs, res.Classes[k].MeanNs}
 	for pi, p := range pairs {
 		res.Comparisons = append(res.Comparisons, Comparison{
-			A: names[p.a], B: names[p.b], T: pairT[pi], Crop: pairCrop[pi],
+			A: names[p.a], B: names[p.b], T: pairT[pi], Crop: pairCrop[pi], SecondOrder: pairOrder2[pi],
 		})
 	}
 	sort.SliceStable(res.Comparisons, func(i, j int) bool {

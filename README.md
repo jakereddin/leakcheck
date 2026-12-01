@@ -269,9 +269,28 @@ So a clean result from the command does not rule out a leak below those sizes. F
 small leaks such as a byte-by-byte comparison, test the function in-process with the
 Go package instead.
 
+## Second-order test
+
+By default leakcheck compares the mean time of each class. A function can leak
+without changing its average, for example when a secret input makes timing more
+variable. `Config.SecondOrder` (`-second-order` on the command) also runs the same
+t-test on each sample's squared distance from its class's mean (dudect's
+centred-product preprocessing), which sees that kind of leak. The report says
+"second-order" when that test produced the worst result.
+
+In a test where the fixed input took 1 µs or 3 µs at random and every other input
+took 2 µs, the first-order test saw nothing (|t| 1.7 to 4.8 over three runs) and the
+second-order test reached |t| in the thousands within three rounds.
+
+It is off by default because it adds comparisons. In 40 runs of constant-time
+functions with it on (`subtle.ConstantTimeCompare` and a fixed 2 µs wait, 20 seeds
+each) none was flagged and the largest final |t| was 2.7. In 8 runs of the command in
+loop mode against a program with no leak, 7 were clean and one was inconclusive at
+|t| 10.2. None was reported as a leak. Squaring amplifies outliers, so keep the
+default cropping when you turn it on.
+
 ## Roadmap
 
-- Second-order (centred-product) preprocessing, as in dudect
 - A shared test-methodology spec, with ports for Rust and Python
 
 ## Development
