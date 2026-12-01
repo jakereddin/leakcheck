@@ -230,6 +230,20 @@ needs no changes. The input goes to stdin, or into the arguments as hex wherever
 Exit status: `0` no leak detected, `1` leak detected, `2` error, `3` inconclusive.
 `-json` prints a machine-readable result.
 
+### CI reports
+
+`-junit FILE` and `-sarif FILE` write a report next to the normal output. The exit
+status is unchanged.
+
+- **JUnit XML:** one test case. A leak is a failure, an inconclusive run is skipped.
+- **SARIF 2.1.0:** rule `LC001` (leak, error) or `LC002` (inconclusive, warning). A
+  clean run has no results. GitHub code scanning needs a file in the repository to
+  attach a result to, so pass one with `-sarif-source path/to/harness.go`.
+
+```
+leakcheck -fixed 4242424242424242 -sarif leakcheck.sarif -sarif-source cmd/harness/main.go -- ./harness
+```
+
 ### How small a leak can it see?
 
 The command times a pipe round trip or a whole process start, so it is much less
@@ -258,7 +272,6 @@ Go package instead.
 ## Roadmap
 
 - Second-order (centred-product) preprocessing, as in dudect
-- JUnit and SARIF output for CI dashboards
 - A shared test-methodology spec, with ports for Rust and Python
 
 ## Development

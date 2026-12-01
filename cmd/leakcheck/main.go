@@ -103,6 +103,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		seed     = fs.Uint64("seed", 0, "seed for the input sequence (default: fixed)")
 		timeout  = fs.Duration("timeout", 10*time.Second, "loop mode: give up if the program makes no progress for this long")
 		asJSON   = fs.Bool("json", false, "print the result as JSON")
+		junit    = fs.String("junit", "", "also write a JUnit XML report to this file")
+		sarif    = fs.String("sarif", "", "also write a SARIF 2.1.0 report to this file")
+		source   = fs.String("sarif-source", "", "repository path a SARIF result is attached to (GitHub code scanning needs one)")
 	)
 	fs.Var(&classes, "class", "a named fixed input NAME=HEX; repeat for several classes")
 	fs.Usage = func() {
@@ -226,6 +229,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 	} else {
 		fmt.Fprintf(stdout, "mode: %s, program: %s\n%s\n", *mode, strings.Join(cmdArgs, " "), res)
+	}
+
+	if err := writeReports(*junit, *sarif, *source, res, cmdArgs); err != nil {
+		return fail("%v", err)
 	}
 
 	switch res.Verdict {
