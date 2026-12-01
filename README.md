@@ -196,12 +196,70 @@ path. These are one machine, one Go version and a small number of runs.
 - **Shared CI runners are noisy.** If a check is inconclusive, raise `MaxRounds` or
   run it on a dedicated runner.
 
+## Command line
+
+`leakcheck` tests a separate program from the outside, so the code under test can be
+written in any language.
+
+```
+go install github.com/jakereddin/leakcheck/cmd/leakcheck@latest
+leakcheck -fixed 4242424242424242 -- ./my-harness
+```
+
+Choose the input with `-size N` (fixed input is all zeros), `-fixed HEX`, or several
+`-class NAME=HEX`. Random inputs of the same length are always tested too.
+
+**Loop mode (default).** The program is started once. For each sample leakcheck writes
+one input of exactly the chosen length to its stdin and waits for one byte on its
+stdout. Do the work between reading the input and writing that byte, flush the byte
+at once, and exit when stdin closes. A harness is a few lines:
+
+```go
+buf := make([]byte, 16)
+for {
+    if _, err := io.ReadFull(os.Stdin, buf); err != nil { return }
+    verify(buf)                 // the code under test
+    os.Stdout.Write([]byte{1})  // unbuffered reply
+}
+```
+
+**Spawn mode (`-mode spawn`).** The program is started again for every sample, so it
+needs no changes. The input goes to stdin, or into the arguments as hex wherever
+`{hex}` appears. The exit status is ignored.
+
+Exit status: `0` no leak detected, `1` leak detected, `2` error, `3` inconclusive.
+`-json` prints a machine-readable result.
+
+### How small a leak can it see?
+
+The command times a pipe round trip or a whole process start, so it is much less
+sensitive than the library. Measured on a 2-core Linux VM with a program that spins
+for a fixed time only when the input equals the secret (a few runs per row, so treat
+these as rough):
+
+| Mode | Extra time on the secret | Result |
+| --- | --- | --- |
+| loop | none (8 runs) | no leak detected every time |
+| loop | 500 ns | mostly no leak detected or inconclusive |
+| loop | 1 µs | inconclusive (3 of 3) |
+| loop | 2 µs and above | leak detected (6 of 6) |
+| spawn | none (2 runs) | no leak detected |
+| spawn | 100 µs | inconclusive (2 of 2) |
+| spawn | 300 µs and above | leak detected (6 of 6) |
+
+At the library's thresholds (inconclusive above 5, leak above 10) one of five
+no-leak loop runs was reported as a leak, because pipe timing is noisy and drifts. The
+command therefore defaults to 10 and 20. Change them with `-warn-t` and `-fail-t`.
+
+So a clean result from the command does not rule out a leak below those sizes. For
+small leaks such as a byte-by-byte comparison, test the function in-process with the
+Go package instead.
+
 ## Roadmap
 
 - Second-order (centred-product) preprocessing, as in dudect
 - JUnit and SARIF output for CI dashboards
 - A shared test-methodology spec, with ports for Rust and Python
-- A `leakcheck` command for testing a binary through a small stdin harness
 
 ## Development
 
